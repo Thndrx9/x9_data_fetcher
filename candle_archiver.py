@@ -54,7 +54,7 @@ from typing import Optional
 import psycopg2
 import psycopg2.extras
 
-from x9_data_fetcher.market_time import now_kolkata, tz_kolkata
+from x9_data_fetcher.market_time import cas_continuous_end_ms, now_kolkata, tz_kolkata
 from x9_data_fetcher.pg_writer import (
     _conn_params,
     _safe_print,
@@ -114,102 +114,137 @@ def _ensure_candle1m_table(conn, symbol: str) -> str:
     return table
 
 
-# Same bucket/session-open math used throughout this codebase and the
-# x9 client (backfill_manager.py's _fetch_1m_candles_from_main_db) —
-# IST minute-bucket boundary via UTC-ms arithmetic, no per-row Python
-# datetime conversion needed since this all happens server-side in SQL.
+# IST minute-bucket boundary via UTC-ms arithmetic, done server-side in SQL
+# (no per-row Python datetime conversion).
+#
+# This is the SQL twin of parquet_archiver._build_candles — the two MUST
+# stay in step, because the same day's candles can be produced by either
+# and are compared. Rules (checked against the broker's own 1m candles for
+# ADANIPORTS and RELIANCE on 23-11, 27-11, 01-12 and 02-12-2026):
+#
+#   1. Bucket by ltt (exchange time), ticks ordered by (ltt, ingest_ns).
+#      timestamp is our receive time (~0.6 s after ltt) and is only the
+#      fallback for a tick whose ltt is missing/0 (the "clock_ms" below).
+#   2. Pre-open ticks (clock 09:00-09:15) fold into the 09:15 candle: open
+#      is the opening price and the volume includes the pre-open volume.
+#   3. High/low are widened with the feed's running DAY high/low: when the
+#      day high rises (or the day low falls) between two consecutive ticks,
+#      a trade happened that never showed up as an ltp, so that tick's
+#      candle takes the new extreme. NULL/0 day fields never widen.
 #
 # {fo_cutoff_clause} is filled in by _build_1m_candles_for_day: for an
 # F&O-eligible symbol (goes through NSE's Closing Auction Session), it's
-# a hard "< 15:15" upper bound — continuous trading genuinely ends there
-# for these symbols, so anything after simply never enters candle-
-# building at all, rather than trying to detect the CAS artifacts
-# after the fact. For a non-F&O symbol it's empty — real continuous
-# trading keeps going normally to market close, unchanged from how
-# this always worked.
+# a hard upper bound at that DAY's CAS start (15:15 before 2026-12-07,
+# 15:30 from then on — market_time.cas_continuous_end) — continuous
+# trading genuinely ends there for these symbols, so anything after simply
+# never enters candle-building at all, rather than trying to detect the
+# CAS artifacts after the fact. For a non-F&O symbol it's empty — real
+# continuous trading keeps going normally to market close, unchanged from
+# how this always worked.
+#
+# {day_high_expr} / {day_low_expr}: normally the quote table's own running
+# day high/low columns. A table that hasn't been reconciled to the current
+# schema yet (columns missing) is retried with NULL there, i.e. candles
+# without the high/low widening, instead of failing the whole archive pass.
+#
+# Query parameters: %(start)s / %(end)s = IST day bounds in UTC ms.
 _BUILD_1M_CANDLES_SQL = """
-    WITH b AS (
+    WITH a AS (
         SELECT
-            timestamp,
+            ingest_ns,
             ltp,
             COALESCE(volume, 0) AS cum_volume,
-            (
-                (timestamp + 19800000) - MOD(timestamp + 19800000, 86400000)
-                + 33300000
-                + (GREATEST(MOD(timestamp + 19800000, 86400000) - 33300000, 0) / 60000) * 60000
-                - 19800000
-            ) AS bucket_ms
+            {day_high_expr} AS day_high,
+            {day_low_expr} AS day_low,
+            CASE WHEN ltt IS NOT NULL AND ltt > 0 THEN ltt ELSE timestamp END AS clock_ms
         FROM {table}
-        WHERE timestamp >= %s AND timestamp < %s
+        -- timestamp window = index-friendly pre-filter only; the real day
+        -- window is applied to clock_ms below.
+        WHERE timestamp >= %(start)s AND timestamp < %(end)s
           AND ltp IS NOT NULL
-          AND MOD(timestamp + 19800000, 86400000) >= 33300000
+    ),
+    b AS (
+        SELECT a.*, MOD(clock_ms + 19800000, 86400000) AS since_midnight
+        FROM a
+        WHERE clock_ms >= %(start)s AND clock_ms < %(end)s
+    ),
+    c AS (
+        -- 32400000 = 09:00 IST: earliest pre-open tick that is folded into
+        -- the 09:15 candle; anything earlier (a stale ltt) is dropped.
+        SELECT * FROM b
+        WHERE since_midnight >= 32400000
           {fo_cutoff_clause}
     ),
-    d AS (
-        -- "volume" is the feed's CUMULATIVE volume-traded-today
-        -- counter, not a per-tick quantity — diff consecutive
-        -- readings to recover each tick's own contribution rather
-        -- than summing last_quantity (which double-counts on any
-        -- duplicate/depth-only re-broadcast tick that carries no new
-        -- trade). This query is scoped to a single calendar day
-        -- (the WHERE clause above), so no cross-day counter-reset to
-        -- handle here. The day's first in-session tick has no prior
-        -- row in this window — the counter starts at 0 at day open,
-        -- so that tick's own cumulative value already IS its full
-        -- incremental contribution (LAG → NULL → COALESCE to 0
-        -- baseline).
-        --
-        -- GENERAL GAP GUARD: if a tick arrives more than 90s after the
-        -- previous one — a genuine websocket outage, mid-day or
-        -- otherwise — its cumulative-volume jump reflects EVERYTHING
-        -- that happened during that whole silent stretch, not just its
-        -- own single minute. Attributing all of it to the one bucket
-        -- that tick happens to land in would produce a misleading
-        -- volume spike. So that tick's contribution is zeroed instead
-        -- of diffed — its price (ltp) is still used for
-        -- high/low/open/close as normal, only its volume is treated as
-        -- unreliable and dropped. This is independent of the F&O
-        -- cutoff above — it applies to any symbol, any time of day,
-        -- for genuine outages the fo_cutoff_clause doesn't already
-        -- exclude outright.
-        --
-        -- GREATEST also still guards against any out-of-order tick
-        -- producing a spurious negative diff.
+    g AS (
         SELECT
-            timestamp,
+            clock_ms,
+            ingest_ns,
             ltp,
+            cum_volume,
+            day_high,
+            day_low,
+            since_midnight,
+            -- minute bucket; pre-open ticks (before 09:15) land in 09:15
+            (
+                (clock_ms - since_midnight)
+                + 33300000
+                + (GREATEST(since_midnight - 33300000, 0) / 60000) * 60000
+            ) AS bucket_ms,
+            LAG(clock_ms)       OVER w AS prev_clock,
+            LAG(since_midnight) OVER w AS prev_since_midnight,
+            LAG(cum_volume)     OVER w AS prev_cum_volume,
+            LAG(day_high)       OVER w AS prev_day_high,
+            LAG(day_low)        OVER w AS prev_day_low
+        FROM c
+        WINDOW w AS (ORDER BY clock_ms ASC, ingest_ns ASC)
+    ),
+    d AS (
+        -- "volume" is the feed's CUMULATIVE volume-traded-today counter,
+        -- not a per-tick quantity — diff consecutive readings to recover
+        -- each tick's own contribution rather than summing last_quantity
+        -- (which double-counts on any duplicate/depth-only re-broadcast
+        -- tick that carries no new trade). Scoped to one calendar day, so
+        -- no cross-day counter reset to handle. The first tick of the day
+        -- keeps its whole cumulative value (LAG -> NULL): that is the
+        -- pre-open volume, which the broker also counts in the 09:15
+        -- candle.
+        --
+        -- GENERAL GAP GUARD: a tick arriving more than 90s after the
+        -- previous one — a genuine websocket outage — carries EVERYTHING
+        -- that traded during the silence, so its volume is zeroed rather
+        -- than dumped into one bucket (its price is still used). The step
+        -- from the pre-open snapshot to the first live tick is not an
+        -- outage and is exempt. GREATEST also guards against any
+        -- out-of-order tick producing a negative diff.
+        SELECT
             bucket_ms,
+            clock_ms,
+            ingest_ns,
+            ltp,
             CASE
-                WHEN prev_timestamp IS NULL THEN cum_volume
-                WHEN (timestamp - prev_timestamp) > 90000 THEN 0
+                WHEN prev_clock IS NULL THEN cum_volume
+                WHEN (clock_ms - prev_clock) > 90000 AND prev_since_midnight >= 33300000 THEN 0
                 ELSE GREATEST(cum_volume - prev_cum_volume, 0)
-            END AS tick_volume
-        FROM (
-            SELECT
-                timestamp,
-                ltp,
-                bucket_ms,
-                cum_volume,
-                LAG(timestamp)   OVER (ORDER BY timestamp ASC) AS prev_timestamp,
-                LAG(cum_volume)  OVER (ORDER BY timestamp ASC) AS prev_cum_volume
-            FROM b
-        ) g
+            END AS tick_volume,
+            CASE WHEN day_high > prev_day_high THEN day_high END AS new_high,
+            CASE WHEN day_low  < prev_day_low  THEN day_low  END AS new_low
+        FROM g
     )
     SELECT
         bucket_ms,
-        (array_agg(ltp ORDER BY timestamp ASC))[1]  AS open,
-        MAX(ltp)                                     AS high,
-        MIN(ltp)                                     AS low,
-        (array_agg(ltp ORDER BY timestamp DESC))[1] AS close,
-        SUM(tick_volume)                             AS volume
+        (array_agg(ltp ORDER BY clock_ms ASC,  ingest_ns ASC))[1]  AS open,
+        GREATEST(MAX(ltp), MAX(new_high))                           AS high,
+        LEAST(MIN(ltp), MIN(new_low))                               AS low,
+        (array_agg(ltp ORDER BY clock_ms DESC, ingest_ns DESC))[1] AS close,
+        SUM(tick_volume)                                            AS volume
     FROM d
     GROUP BY bucket_ms
     ORDER BY bucket_ms
 """
 
-# 54900000 ms = 15:15 IST-since-midnight (matches the ms-arithmetic used
-# throughout this file, e.g. 33300000 = 09:15).
-_FO_CUTOFF_MS = 54900000
+_DAY_HIGH_EXPR = "CASE WHEN high > 0 THEN high END"
+_DAY_LOW_EXPR = "CASE WHEN low  > 0 THEN low  END"
+_NO_DAY_EXPR = "NULL::double precision"
 
 
 def _build_1m_candles_for_day(conn, quote_table: str, day_start_ms: int, day_end_ms: int, is_fo: bool) -> list:
@@ -219,27 +254,56 @@ def _build_1m_candles_for_day(conn, quote_table: str, day_start_ms: int, day_end
     volume) method — see _BUILD_1M_CANDLES_SQL's inline comment.
 
     is_fo: whether this symbol has active F&O contracts (goes through
-    NSE's Closing Auction Session). When True, ticks at/after 15:15 IST
-    are excluded outright — continuous trading genuinely ends there for
-    these symbols, so there's nothing genuine to build a candle from
-    past that point. When False, no time restriction is added beyond
-    the normal 09:15 session start — trading continues normally to
-    market close, unchanged from how this always worked.
+    NSE's Closing Auction Session). When True, ticks at/after that day's
+    CAS start are excluded outright — 15:15 IST before 2026-12-07, 15:30
+    from then on (market_time.cas_continuous_end) — continuous trading
+    genuinely ends there for these symbols, so there's nothing genuine to
+    build a candle from past that point. When False, no upper time bound
+    is added — trading continues normally to market close. Ticks are
+    bucketed by ltt and pre-open ticks fold into 09:15; see
+    _BUILD_1M_CANDLES_SQL.
 
     Returns a list of (ts_ms, open, high, low, close, volume) tuples,
     empty if the table doesn't exist or has no ticks in this window.
     """
-    fo_cutoff_clause = (
-        f"AND MOD(timestamp + 19800000, 86400000) < {_FO_CUTOFF_MS}" if is_fo else ""
-    )
-    sql = _BUILD_1M_CANDLES_SQL.format(table=_quote_ident(quote_table), fo_cutoff_clause=fo_cutoff_clause)
-    cur = conn.cursor()
-    try:
-        cur.execute(sql, (day_start_ms, day_end_ms))
+    if is_fo:
+        # day_start_ms is IST midnight in UTC ms, so this is the trading day
+        day = datetime.fromtimestamp(day_start_ms / 1000, tz=tz_kolkata).date()
+        fo_cutoff_clause = f"AND since_midnight < {cas_continuous_end_ms(day)}"
+    else:
+        fo_cutoff_clause = ""
+    params = {"start": day_start_ms, "end": day_end_ms}
+
+    def _run(day_high_expr: str, day_low_expr: str) -> list:
+        sql = _BUILD_1M_CANDLES_SQL.format(
+            table=_quote_ident(quote_table),
+            fo_cutoff_clause=fo_cutoff_clause,
+            day_high_expr=day_high_expr,
+            day_low_expr=day_low_expr,
+        )
+        cur = conn.cursor()
+        cur.execute(sql, params)
         return cur.fetchall()
+
+    try:
+        return _run(_DAY_HIGH_EXPR, _DAY_LOW_EXPR)
     except psycopg2.errors.UndefinedTable:
         conn.rollback()
         return []
+    except psycopg2.errors.UndefinedColumn:
+        # Table predates the high/low columns (pg_writer adds them when its
+        # writer starts). Build without the day high/low widening rather
+        # than aborting the whole archive pass.
+        conn.rollback()
+        _safe_print(
+            f"[CANDLE_ARCHIVER][WARN] {quote_table} has no high/low columns yet "
+            f"— building candles without day high/low widening"
+        )
+        try:
+            return _run(_NO_DAY_EXPR, _NO_DAY_EXPR)
+        except psycopg2.errors.UndefinedTable:
+            conn.rollback()
+            return []
 
 
 def _day_bounds_ms(day: date) -> tuple:
@@ -397,8 +461,9 @@ def archive_aging_out_days(
 
     api_key: OpenAlgo API key — used to fetch (or read from cache) the
     current F&O-eligible symbol list, so a symbol that goes through
-    NSE's Closing Auction Session gets its candles cut off at 15:15
-    instead of continuing to market close. See fo_symbols.py — the
+    NSE's Closing Auction Session gets its candles cut off at that day's
+    CAS start (15:15 before 2026-12-07, 15:30 from then on) instead of
+    continuing to market close. See fo_symbols.py — the
     actual network fetch only happens roughly once a day, not on every
     call, so passing this through here is cheap.
 

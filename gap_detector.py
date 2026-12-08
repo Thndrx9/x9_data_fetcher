@@ -15,7 +15,7 @@ import psycopg2
 
 from x9_data_fetcher import connection_log
 from x9_data_fetcher.market_time import (
-    CAS_CONTINUOUS_END,
+    cas_continuous_end,
     MARKET_CLOSE,
     MARKET_OPEN,
     is_trading_day,
@@ -99,15 +99,17 @@ def _session_last_candle(day: date) -> datetime:
 
 def _cas_last_candle(day: date) -> datetime:
     """Last 1-minute candle that exists for a CAS (F&O-eligible) stock."""
-    cutoff = datetime.combine(day, CAS_CONTINUOUS_END, tzinfo=tz_kolkata)
+    cutoff = datetime.combine(day, cas_continuous_end(day), tzinfo=tz_kolkata)
     return cutoff - timedelta(minutes=1)
 
 
 def _clip_windows_for_cas(windows: List[HistoryWindow]) -> List[HistoryWindow]:
     """
-    CAS stocks have no continuous trading from 15:15, so the broker never
-    has candles after 15:14. Trim each window's end to 15:14 and drop any
-    window that lies entirely at/after 15:15.
+    CAS stocks have no continuous trading once the closing auction starts
+    (15:15 before 2026-12-07, 15:30 from then on — see
+    market_time.cas_continuous_end), so the broker never has candles from
+    that time. Trim each window's end to the last continuous-trading candle
+    of ITS OWN day and drop any window that lies entirely after it.
     """
     clipped: List[HistoryWindow] = []
     for start, end in windows:
@@ -426,7 +428,7 @@ def _find_symbol_gaps(
         )
         day_end_ms = int(
             datetime.combine(
-                day, CAS_CONTINUOUS_END if is_cas else MARKET_CLOSE, tzinfo=tz_kolkata
+                day, cas_continuous_end(day) if is_cas else MARKET_CLOSE, tzinfo=tz_kolkata
             ).timestamp() * 1000
         )
         timestamps = (

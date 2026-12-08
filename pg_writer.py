@@ -32,7 +32,10 @@ JSONB blob. 'daily' candle-history tables are unchanged/legacy JSONB.)
 
     quote_RELIANCE, quote_TCS, quote_WIPRO ...
         timestamp, ingest_ns, ltp, ltt, volume,
-        oi, upper_circuit, lower_circuit
+        oi, upper_circuit, lower_circuit,
+        high, low   (the feed's running DAY high/low — candle_archiver uses
+                     them to widen each candle's high/low; NULL on rows
+                     written before these columns existed)
 
     (symbol/exchange/mode are NOT stored as columns — 100% redundant
     with the table name itself, since each table only ever holds one
@@ -622,6 +625,11 @@ _QUOTE_COLUMN_DEFS = (
     ("oi", "BIGINT"),
     ("upper_circuit", "DOUBLE PRECISION"),
     ("lower_circuit", "DOUBLE PRECISION"),
+    # Running DAY high/low from the feed. Appended LAST on purpose: the
+    # column order must match _parse()'s positional tuple, and
+    # _reconcile_columns() adds them to any existing table.
+    ("high", "DOUBLE PRECISION"),
+    ("low", "DOUBLE PRECISION"),
 )
 
 _DEPTH_COLUMN_DEFS = (
@@ -974,6 +982,7 @@ def _parse(row: dict, prefix: str) -> tuple:
             d.get("ltp"), d.get("ltt"), d.get("volume"),
             d.get("oi"),
             d.get("upper_circuit"), d.get("lower_circuit"),
+            d.get("high"), d.get("low"),
         )
 
     if prefix == "depth":

@@ -23,7 +23,8 @@ from x9_data_fetcher.gap_detector import (
 )
 from x9_data_fetcher.fo_symbols import get_fo_underlyings
 from x9_data_fetcher.market_time import (
-    CAS_CONTINUOUS_END,
+    cas_continuous_end,
+    daily_close_fetch_time,
     MARKET_CLOSE,
     MARKET_OPEN,
     is_market_open,
@@ -405,14 +406,15 @@ class BackfillManager:
             flush=True,
         )
 
-        # CAS (F&O-eligible) symbols have no candles from 15:15 — their
-        # gap windows are clipped and broker rows after 15:14 ignored.
+        # CAS (F&O-eligible) symbols have no candles once the closing
+        # auction starts (15:15 before 2026-12-07, 15:30 from then on) —
+        # their gap windows are clipped and later broker rows ignored.
         # Empty set = unknown (list unavailable): behave as before.
         cas_symbols = get_fo_underlyings(self.api_key)
         if not cas_symbols:
             print(
                 "[BACKFILL][WARN] CAS/F&O symbol list unavailable — not "
-                "clipping gaps at 15:15; CAS symbols may show as failing",
+                "clipping gaps at the CAS cutoff; CAS symbols may show as failing",
                 flush=True,
             )
         self._cas_symbols = cas_symbols
@@ -744,10 +746,13 @@ class BackfillManager:
             parsed_timestamps.append(ts_ms)
             if ts_ms < start_ms or ts_ms > end_ms_tolerant:
                 continue
-            # CAS stock: anything stamped 15:15+ is auction data, not a
-            # continuous-trading candle — keep it out of history.
-            if is_cas and _ms_to_ist(ts_ms).time() >= CAS_CONTINUOUS_END:
-                continue
+            # CAS stock: anything stamped at/after that day's CAS cutoff is
+            # auction data, not a continuous-trading candle — keep it out
+            # of history. The cutoff depends on the candle's own day.
+            if is_cas:
+                candle_ist = _ms_to_ist(ts_ms)
+                if candle_ist.time() >= cas_continuous_end(candle_ist.date()):
+                    continue
             normalized = _normalize_candle(row, symbol, exchange, self.interval)
             if normalized:
                 candles.append(normalized)
@@ -863,22 +868,30 @@ class DailyCloseManager:
             or os.getenv("PG_HDBNAME", "market_history").strip()
             or "market_history"
         )
-        # The broker may take a short while after 15:30 to finalize the
-        # day's daily candle — give it a head start before the first
-        # fetch attempt rather than hammering it with immediate retries.
+        # The broker's daily candle is only final once the closing auction
+        # has matched (15:40-15:45 since 2026-12-07) — run() waits until
+        # market_time.daily_close_fetch_time() (default 15:50, env
+        # X9_DAILY_CLOSE_FETCH_AT) and never less than this settle delay.
         self.settle_delay_sec = max(0.0, settle_delay_sec)
         self.flush_batch_size = flush_batch_size
         self.flush_interval_sec = flush_interval_sec
 
     async def run(self, quote_writer, pg_configured: bool) -> None:
         try:
-            if self.settle_delay_sec > 0:
+            now = now_kolkata()
+            fetch_at = datetime.combine(
+                now.date(), daily_close_fetch_time(), tzinfo=tz_kolkata
+            )
+            wait_sec = max(self.settle_delay_sec, (fetch_at - now).total_seconds())
+            if wait_sec > 0:
                 print(
-                    f"[DAILY_CLOSE] waiting {self.settle_delay_sec:.0f}s for "
-                    f"broker to finalize today's daily candle",
+                    f"[DAILY_CLOSE] waiting {wait_sec:.0f}s (until "
+                    f"~{(now + timedelta(seconds=wait_sec)).strftime('%H:%M:%S')} IST) "
+                    f"for the closing auction to finish and the broker to "
+                    f"finalize today's daily candle",
                     flush=True,
                 )
-                await asyncio.sleep(self.settle_delay_sec)
+                await asyncio.sleep(wait_sec)
             # blocking HTTP + SQLite/PG I/O — off the event loop, same as
             # BackfillManager, so nothing else in the shutdown sequence stalls
             await asyncio.to_thread(self._run_once, quote_writer, pg_configured)
@@ -1028,14 +1041,20 @@ class DailyCloseManager:
         # used for — includes today the moment it's a trading day, closed
         # or not), enforce the invariant here, once, for every caller.
         now = now_kolkata()
-        today_closed = now.time() >= MARKET_CLOSE
+        # Not just "after 15:30": the official close is only set by the
+        # closing auction (matching 15:40-15:45), so today's daily candle
+        # counts as final only from daily_close_fetch_time() (default 15:50).
+        # Fetching earlier could store a provisional close that is never
+        # replaced (the daily writer ignores conflicts).
+        today_closed = now.time() >= max(MARKET_CLOSE, daily_close_fetch_time())
         if not today_closed:
             before = len(required_days)
             required_days = [d for d in required_days if d != now.date()]
             if len(required_days) != before:
                 print(
                     f"[DAILY_CLOSE][BACKFILL] excluding {now.date()} — "
-                    f"market hasn't closed yet today, no daily candle exists to fetch",
+                    f"today's daily close isn't final yet (before "
+                    f"{daily_close_fetch_time().strftime('%H:%M')} IST)",
                     flush=True,
                 )
         if not required_days:
