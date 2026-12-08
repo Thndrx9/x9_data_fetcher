@@ -48,7 +48,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from x9_data_fetcher.fo_symbols import get_fo_underlyings, normalize_symbol
-from x9_data_fetcher.market_time import is_trading_day, market_hours_for
+from x9_data_fetcher.market_time import cas_continuous_end_ms, is_trading_day, market_hours_for
 from x9_data_fetcher.console import colorize as _colorize
 
 _builtin_print = print
@@ -1126,41 +1126,79 @@ _CANDLE_SCHEMA = pa.schema(
 
 _IST_OFFSET_MS = 19_800_000
 _DAY_MS = 86_400_000
+_PRE_OPEN_START_MS = 32_400_000  # 09:00 IST since midnight — earliest pre-open tick folded into 09:15
 _SESSION_OPEN_MS = 33_300_000   # 09:15 IST since midnight
-_FO_CUTOFF_MS = 54_900_000      # 15:15 IST since midnight
+# F&O (CAS) cutoff is per DAY — 15:15 before 2026-12-07, 15:30 from then on;
+# see market_time.cas_continuous_end_ms(day). Keep in step with candle_archiver.
 _VOLUME_GAP_MS = 90_000
 
 
 def _build_candles(df: pd.DataFrame, day: date, is_fo: bool) -> pd.DataFrame:
-    """1-minute candles for ONE symbol's typed quote ticks."""
+    """1-minute candles for ONE symbol's typed quote ticks.
+
+    Rules (checked against the broker's own 1m candles for ADANIPORTS and
+    RELIANCE on 23-11, 27-11, 01-12 and 02-12-2026):
+
+    1. Bucket by ``ltt`` (exchange time), ordering ticks by (ltt, ingest_ns).
+       ``timestamp`` is our receive time, ~0.6 s later; a burst of delayed
+       ticks would otherwise land in the wrong minute. ``timestamp`` is only
+       a fallback for a tick whose ``ltt`` is missing.
+    2. Pre-open ticks (ltt 09:00-09:15) fold into the 09:15 candle: its open
+       is the opening price and its volume includes the pre-open volume,
+       exactly as the broker's 09:15 candle does.
+    3. High/low are widened with the running day high/low fields: when the
+       day high rises (or the day low falls) between two ticks, a trade
+       happened that never showed up as an ``ltp`` — the candle of that tick
+       takes the new extreme.
+    """
     day_start = int(datetime(day.year, day.month, day.day, tzinfo=IST).timestamp() * 1000)
     # daily_close is the broker's synthetic EOD row, not a tick — it never
     # reaches the Postgres quote table the SQL builder reads.
     df = df[(df["record_type"] != "daily_close") & df["timestamp"].notna() & df["ltp"].notna()]
     ts = df["timestamp"].astype("int64")
-    since_midnight = (ts + _IST_OFFSET_MS) % _DAY_MS
-    keep = (ts >= day_start) & (ts < day_start + _DAY_MS) & (since_midnight >= _SESSION_OPEN_MS)
+    if "ltt" in df.columns:
+        ltt = df["ltt"]
+        clock = ltt.where(ltt.notna() & (ltt > 0), ts).astype("int64")
+    else:
+        clock = ts
+    since_midnight = (clock + _IST_OFFSET_MS) % _DAY_MS
+    keep = (clock >= day_start) & (clock < day_start + _DAY_MS) & (since_midnight >= _PRE_OPEN_START_MS)
     if is_fo:
-        keep &= since_midnight < _FO_CUTOFF_MS
-    df = df[keep].sort_values(["timestamp", "ingest_ns"], kind="stable")
+        keep &= since_midnight < cas_continuous_end_ms(day)
+    df = df.loc[keep].copy()
+    df["_clock"] = clock[keep]
+    df = df.sort_values(["_clock", "ingest_ns"], kind="stable")
     if df.empty:
         return pd.DataFrame(columns=_CANDLE_SCHEMA.names[1:])
 
-    ts = df["timestamp"].astype("int64")
+    clock = df["_clock"]
     cum = df["volume"].fillna(0).astype("int64")
     # first tick of the day keeps its whole cumulative volume
     volume = cum.diff().fillna(cum).clip(lower=0)
-    volume = volume.mask(ts.diff() > _VOLUME_GAP_MS, 0)
-    since_open = (ts + _IST_OFFSET_MS) % _DAY_MS - _SESSION_OPEN_MS
+    # a long silence means a feed outage: don't dump the catch-up volume into
+    # one candle. The step from the pre-open snapshot to the first live tick
+    # is not an outage, so it is exempt.
+    prev_is_pre_open = ((clock + _IST_OFFSET_MS) % _DAY_MS < _SESSION_OPEN_MS).shift(1, fill_value=False)
+    volume = volume.mask((clock.diff() > _VOLUME_GAP_MS) & ~prev_is_pre_open, 0)
+    # pre-open ticks (before 09:15) go into the 09:15 candle
+    since_open = ((clock + _IST_OFFSET_MS) % _DAY_MS - _SESSION_OPEN_MS).clip(lower=0)
 
     ticks = pd.DataFrame(
         {
             "ts_ms": day_start + _SESSION_OPEN_MS + since_open // 60_000 * 60_000,
             "ltp": df["ltp"],
             "volume": volume.astype("int64"),
+            "new_high": float("nan"),
+            "new_low": float("nan"),
         }
     )
-    return (
+    if "high" in df.columns and "low" in df.columns:
+        day_high = df["high"].where(df["high"] > 0)
+        day_low = df["low"].where(df["low"] > 0)
+        ticks["new_high"] = day_high.where(day_high.diff() > 0)
+        ticks["new_low"] = day_low.where(day_low.diff() < 0)
+
+    candles = (
         ticks.groupby("ts_ms", sort=True)
         .agg(
             open=("ltp", "first"),
@@ -1168,16 +1206,25 @@ def _build_candles(df: pd.DataFrame, day: date, is_fo: bool) -> pd.DataFrame:
             low=("ltp", "min"),
             close=("ltp", "last"),
             volume=("volume", "sum"),
+            new_high=("new_high", "max"),
+            new_low=("new_low", "min"),
         )
         .reset_index()
     )
+    candles["high"] = candles[["high", "new_high"]].max(axis=1)
+    candles["low"] = candles[["low", "new_low"]].min(axis=1)
+    return candles[["ts_ms", "open", "high", "low", "close", "volume"]]
 
 
 def _iter_symbol_ticks(path: Path):
     """Yield (symbol, ticks) one symbol at a time from a combined typed quote
     file (written symbol by symbol, so each symbol's rows are contiguous)."""
-    columns = ["symbol", "record_type", "timestamp", "ingest_ns", "ltp", "volume"]
     parquet = pq.ParquetFile(path)
+    available = set(parquet.schema_arrow.names)
+    columns = ["symbol", "record_type", "timestamp", "ingest_ns", "ltp", "volume"]
+    # ltt (bucket clock) and the day high/low fields (high/low widening); an
+    # older file without them still converts, with the previous behaviour.
+    columns += [c for c in ("ltt", "high", "low") if c in available]
     symbol, parts = None, []
     for i in range(parquet.num_row_groups):
         group = parquet.read_row_group(i, columns=columns).to_pandas()
@@ -1244,7 +1291,7 @@ def convert_day_to_candles(day: date, api_key: str, archive_root: Optional[Path]
                 break
             try:
                 fo_symbols = {normalize_symbol(s) for s in get_fo_underlyings(api_key)}
-                # Ticks get deleted afterwards, so never guess the 15:15 cutoff.
+                # Ticks get deleted afterwards, so never guess the CAS cutoff.
                 if not fo_symbols:
                     raise ValueError("F&O symbol list unavailable")
                 rows = _convert_once(archive_root, day, fo_symbols)

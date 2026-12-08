@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
@@ -27,10 +28,42 @@ except ImportError:
 MARKET_OPEN = dtime(9, 15)
 MARKET_CLOSE = dtime(15, 30)
 PRE_CONNECT = dtime(9, 14)  # 1 minute before market open
-# NSE Closing Auction Session (CAS): F&O-eligible stocks stop continuous
-# trading here (the auction runs to ~15:30), so no 1-minute candles exist
-# for them from this time on — last real candle is 15:14.
-CAS_CONTINUOUS_END = dtime(15, 15)
+# NSE Closing Auction Session (CAS): securities with listed derivatives stop
+# continuous trading when the auction starts, so no 1-minute candles exist
+# for them from that time on.
+#   - before 2026-12-07: continuous trading ended at 15:15 (last candle 15:14)
+#   - from   2026-12-07: it ends at 15:30 (last candle 15:29); the auction
+#     itself runs 15:30-~15:40
+# The cutoff therefore depends on the trading DAY — always use
+# cas_continuous_end(day), never a fixed time, so archives/backfills of days
+# before the change keep using the old rule.
+CAS_NEW_RULE_START = date(2026, 12, 7)
+_CAS_END_OLD = dtime(15, 15)
+_CAS_END_NEW = dtime(15, 30)
+
+
+def cas_continuous_end(day: date) -> dtime:
+    """Time at which continuous trading ends for CAS securities on `day`."""
+    return _CAS_END_NEW if day >= CAS_NEW_RULE_START else _CAS_END_OLD
+
+
+def cas_continuous_end_ms(day: date) -> int:
+    """cas_continuous_end(day) as IST milliseconds since midnight."""
+    t = cas_continuous_end(day)
+    return (t.hour * 60 + t.minute) * 60_000
+
+
+# The broker's official daily (EOD) candle is only final once the closing
+# auction has matched and confirmed (15:40-15:45); the post-close session
+# opens at 15:50. Daily-close fetches wait until this time. Override with
+# X9_DAILY_CLOSE_FETCH_AT=HH:MM.
+_DAILY_CLOSE_FETCH_DEFAULT = dtime(15, 50)
+
+
+def daily_close_fetch_time() -> dtime:
+    """IST time of day after which today's daily candle is treated as final."""
+    parsed = _parse_hhmm(os.getenv("X9_DAILY_CLOSE_FETCH_AT", "").strip())
+    return parsed or _DAILY_CLOSE_FETCH_DEFAULT
 
 # ── Trading calendar ────────────────────────────────────────────────────
 _CALENDAR_FILE = Path(__file__).resolve().parent / "trading_calendar.json"

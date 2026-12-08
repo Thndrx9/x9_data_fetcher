@@ -3,10 +3,12 @@ fo_symbols.py — F&O-eligible underlying list, sourced from OpenAlgo.
 
 Problem this solves: NSE's Closing Auction Session (CAS) only applies to
 stocks that have active F&O (futures & options) contracts — those stocks
-stop continuous trading at 15:15, while every other stock keeps trading
-normally to 15:30. candle_archiver.py needs to know, per symbol, which
-group it's in, so it can stop building candles at 15:15 for F&O symbols
-specifically, without cutting off real trading data for everyone else.
+stop continuous trading when the auction starts (15:15 before 2026-12-07,
+15:30 from then on — see market_time.cas_continuous_end), while every other
+stock keeps trading normally to 15:30. candle_archiver.py needs to know,
+per symbol, which group it's in, so it can stop building candles at that
+cutoff for F&O symbols specifically, without cutting off real trading data
+for everyone else.
 
 Rather than scraping NSE's website (session/cookie handling, a daily-
 changing download URL), this asks OpenAlgo directly — it already
@@ -27,8 +29,9 @@ refresh.
 
 Every time a fresh fetch happens, this also writes cas_symbols.csv —
 one row per symbol in symbols.csv, flagged True/False for whether it
-goes through NSE's Closing Auction Session (15:15 close) or trades
-normally to 15:30. Same daily cadence as the underlying list itself,
+goes through NSE's Closing Auction Session (continuous trading ends
+15:15 before 2026-12-07, 15:30 after) or trades normally to 15:30.
+Same daily cadence as the underlying list itself,
 no separate script or schedule needed to keep it current.
 
 Usage:
@@ -145,8 +148,8 @@ def _write_cas_symbols_csv(underlyings: Set[str]) -> None:
     Cross-references the fresh F&O set against symbols.csv and writes
     cas_symbols.csv — one row per symbol you actually track, flagged
     True/False for whether it goes through NSE's Closing Auction
-    Session (ends continuous trading at 15:15) or trades normally to
-    15:30. Called automatically after every successful fresh fetch in
+    Session (ends continuous trading at 15:15 before 2026-12-07, 15:30
+    from then on) or trades normally to 15:30. Called automatically after every successful fresh fetch in
     get_fo_underlyings() below, so this file stays in sync with the
     same once-a-day refresh cadence — no separate script or schedule
     needed.
@@ -188,7 +191,7 @@ def _write_cas_symbols_csv(underlyings: Set[str]) -> None:
 
     print(
         f"[FO_SYMBOLS] cas_symbols.csv refreshed — {len(rows)} symbol(s), "
-        f"{cas_count} go through CAS (end at 15:15)",
+        f"{cas_count} go through CAS (candles cut at the day's CAS start: 15:15 before 2026-12-07, 15:30 after)",
         flush=True,
     )
 
