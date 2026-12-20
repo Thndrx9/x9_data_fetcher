@@ -1,5 +1,6 @@
+import collections
 import json
-import queue
+import os
 import re
 import sqlite3
 import threading
@@ -40,6 +41,53 @@ DUAL_WRITE_SECONDS = 9
 
 _VALID_PREFIXES = ("depth", "quote")
 
+
+def _env_num(name: str, default, cast):
+    """Read a numeric env var, falling back to `default` if unset/invalid."""
+    try:
+        return cast(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return cast(default)
+
+
+# ---------------------------------------------------------------------------
+# Writer in-memory queue limits
+# ---------------------------------------------------------------------------
+# enqueue() never blocks (it is called from the asyncio loop), so if a writer
+# thread stalls or dies, ticks pile up in memory. Before this limit existed an
+# unbounded queue behind a dead Depth writer grew until the kernel OOM-killed
+# the whole process. Now the OLDEST ticks are dropped once the backlog exceeds
+# EITHER limit, whichever is hit first:
+#   - age:   a tick waiting longer than MAX_QUEUE_AGE_SEC is dropped
+#   - count: a hard cap, because memory held under an age limit alone depends
+#            on the tick rate (which spikes at the open)
+# Normal operation keeps the queue near-empty (flushes every ~1s), so neither
+# limit is reached unless a writer is genuinely stuck.
+MAX_QUEUE_ITEMS   = _env_num("X9_WRITER_QUEUE_MAX_ITEMS", "100000", int)
+MAX_QUEUE_AGE_SEC = _env_num("X9_WRITER_QUEUE_MAX_AGE_SEC", "600", float)
+DROP_REPORT_INTERVAL_SEC = 60.0   # at most one "dropped N ticks" line per minute
+
+# ---------------------------------------------------------------------------
+# Retry / restart policy
+# ---------------------------------------------------------------------------
+SQLITE_RETRY_TRIES      = 5       # attempts per DDL step on a transient error
+SQLITE_RETRY_BASE_DELAY = 0.2     # sleeps 0.2s, 0.4s, 0.6s, ...
+WRITER_RESTART_BASE_DELAY  = 2.0  # crashed writer thread restarts after 2s, 4s, ...
+WRITER_RESTART_MAX_DELAY   = 30.0
+WRITER_RESTART_RESET_AFTER = 300.0  # a run this long counts as healthy again
+
+# Transient SQLite errors worth retrying. "schema has changed" is what killed
+# the Depth writer on 2026-12-15 (a sibling connection changed the schema of
+# the same hourly file mid-statement).
+_RETRYABLE_SQLITE = ("schema has changed", "database is locked", "database table is locked")
+
+# Quote and Depth are two threads in ONE process pointed at the SAME hourly
+# SQLite file by default, so every schema change (CREATE TABLE/INDEX) from
+# either thread goes through this lock. Only one thread runs DDL at a time,
+# which removes the interleaved-schema-change race. Never hold this lock while
+# holding an open SQLite write transaction (see _ensure_table).
+_ddl_lock = threading.Lock()
+
 # ---------------------------------------------------------------------------
 # Per-symbol table strategy
 # ---------------------------------------------------------------------------
@@ -67,8 +115,9 @@ _VALID_PREFIXES = ("depth", "quote")
 #
 # Two independent TickWriter instances are created — one with
 # prefix="depth", one with prefix="quote" — each with its own thread,
-# queue, and SQLite connections. They never share state; this file is a
-# single source of shared logic, not a merge of the two writers' data.
+# queue, and SQLite connections. They do NOT share row data, but by default
+# they DO share the same hourly SQLite file, and therefore its schema — so
+# all DDL is serialized through _ddl_lock (see below).
 # ---------------------------------------------------------------------------
 
 
@@ -214,6 +263,43 @@ def _load_existing_tables(conn: sqlite3.Connection, prefix: str, tag: str) -> Se
     return tables
 
 
+def _with_retry(fn, what: str, tag: str, tries: int = SQLITE_RETRY_TRIES):
+    """
+    Call fn(); on a transient SQLite error ("schema has changed", "database is
+    locked") sleep briefly and try again, up to `tries` attempts. Any other
+    error, or running out of attempts, is re-raised. Sleeps happen with no
+    lock held, so a retrying thread never blocks its sibling writer.
+    """
+    for attempt in range(1, tries + 1):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if attempt >= tries or not any(m in msg for m in _RETRYABLE_SQLITE):
+                raise
+            delay = SQLITE_RETRY_BASE_DELAY * attempt
+            print(
+                f"{tag}[WARN] {what} failed ({exc}); "
+                f"retry {attempt}/{tries - 1} in {delay:.1f}s",
+                flush=True,
+            )
+            time.sleep(delay)
+
+
+def _table_ddl(table: str) -> Tuple[str, str]:
+    """The CREATE TABLE and CREATE INDEX statements for one symbol table."""
+    return (
+        f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            timestamp INTEGER,
+            ingest_ns INTEGER,
+            raw_json  TEXT
+        )
+        """,
+        f"CREATE INDEX IF NOT EXISTS idx_{table} ON {table} (timestamp)",
+    )
+
+
 def _ensure_table(
     conn: sqlite3.Connection, sym: str, known_tables: Set[str], prefix: str
 ) -> Tuple[str, bool]:
@@ -223,24 +309,78 @@ def _ensure_table(
     called only once per symbol per DB file. `created` lets the caller batch
     a single summary log line per flush instead of printing per symbol —
     printing here directly produced ~200 lines every hourly rollover.
+
+    DDL runs under _ddl_lock and is retried on transient SQLite errors.
     """
     table = f"{prefix}_{_safe_symbol(sym)}"
     if table in known_tables:
         return table, False
 
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS {table} (
-            timestamp INTEGER,
-            ingest_ns INTEGER,
-            raw_json  TEXT
-        )
-    """)
-    conn.execute(
-        f"CREATE INDEX IF NOT EXISTS idx_{table} ON {table} (timestamp)"
-    )
-    conn.commit()
+    tag = f"[TICK_WRITER:{prefix.upper()}]"
+
+    # Commit any open implicit transaction (rows from earlier symbols in this
+    # flush) BEFORE waiting for _ddl_lock. Otherwise this thread would hold the
+    # SQLite write lock while waiting for _ddl_lock, while the thread holding
+    # _ddl_lock waits for that same SQLite write lock — a deadlock that only
+    # clears when busy_timeout expires. Committing here is what the old code
+    # did right after its DDL anyway, so no behaviour changes.
+    if conn.in_transaction:
+        _with_retry(conn.commit, "commit pending rows before DDL", tag)
+
+    def _create() -> None:
+        with _ddl_lock:
+            try:
+                for stmt in _table_ddl(table):
+                    conn.execute(stmt)
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    _with_retry(_create, f"create table {table}", tag)
     known_tables.add(table)
     return table, True
+
+
+def _precreate_tables(
+    conn: sqlite3.Connection,
+    symbols: Set[str],
+    known_tables: Set[str],
+    prefix: str,
+) -> int:
+    """
+    Create every missing <prefix>_<symbol> table (and index) in ONE
+    transaction under _ddl_lock — ~400 schema changes become one commit, and
+    the sibling writer cannot interleave its own DDL on the same file.
+    Returns the number of tables created.
+    """
+    tag = f"[TICK_WRITER:{prefix.upper()}]"
+    todo = sorted(
+        f"{prefix}_{_safe_symbol(s)}" for s in symbols
+        if f"{prefix}_{_safe_symbol(s)}" not in known_tables
+    )
+    if not todo:
+        return 0
+
+    def _batch() -> None:
+        if conn.in_transaction:
+            conn.commit()
+        with _ddl_lock:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for table in todo:
+                    for stmt in _table_ddl(table):
+                        conn.execute(stmt)
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    _with_retry(_batch, f"pre-create {len(todo)} tables", tag)
+    known_tables.update(todo)
+    return len(todo)
 
 
 @lru_cache(maxsize=512)
@@ -248,6 +388,45 @@ def _insert_sql(table: str) -> str:
     """Cache INSERT SQL per table — 3 columns (timestamp, ingest_ns, raw_json), built once per symbol."""
     placeholders = ",".join(["?"] * 3)
     return f"INSERT INTO {table} VALUES ({placeholders})"
+
+
+def _is_open(conn) -> bool:
+    try:
+        conn.in_transaction
+        return True
+    except sqlite3.ProgrammingError:      # "Cannot operate on a closed database"
+        return False
+
+
+def _insert_rows(
+    conn: sqlite3.Connection, sql: str, parsed: List[tuple], tag: str, sym: str
+) -> None:
+    """
+    executemany() for one symbol's batch, retried on transient SQLite errors
+    ("database is locked", "schema has changed").
+
+    The batch runs inside a SAVEPOINT so each attempt is all-or-nothing: if an
+    attempt fails after inserting some rows, ROLLBACK TO undoes them before the
+    retry, so a retry can never leave duplicate rows. An explicit BEGIN is
+    issued first when no transaction is open, so the SAVEPOINT is nested and
+    RELEASE does not commit — _flush still commits once for all symbols.
+    """
+    def _attempt() -> None:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        conn.execute("SAVEPOINT x9_ins")
+        try:
+            conn.executemany(sql, parsed)
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK TO x9_ins")
+                conn.execute("RELEASE x9_ins")
+            except sqlite3.Error:
+                pass            # surface the original error, not this one
+            raise
+        conn.execute("RELEASE x9_ins")
+
+    _with_retry(_attempt, f"insert {len(parsed)} row(s) for {sym}", tag)
 
 
 def _parse_row(row: dict) -> tuple:
@@ -293,6 +472,8 @@ class TickWriter:
         known_symbols=None,
         flush_batch_size: int = 200,
         flush_interval_sec: float = 1.0,
+        max_queue_items: "int | None" = None,
+        max_queue_age_sec: "float | None" = None,
     ):
         if prefix not in _VALID_PREFIXES:
             raise ValueError(f"prefix must be one of {_VALID_PREFIXES}, got {prefix!r}")
@@ -313,7 +494,20 @@ class TickWriter:
             {str(s).upper() for s in known_symbols} if known_symbols else set()
         )
 
-        self._q: queue.Queue = queue.Queue()
+        # Pending ticks: (monotonic_enqueue_time, wall_enqueue_time, symbol, row).
+        # Guarded by _cond. Bounded by age and count — see MAX_QUEUE_* above.
+        self.max_queue_items   = max(1, int(max_queue_items or MAX_QUEUE_ITEMS))
+        self.max_queue_age_sec = float(max_queue_age_sec or MAX_QUEUE_AGE_SEC)
+        self._conns: list = []          # connections opened by _run, closed on a crash
+        self._buf: collections.deque = collections.deque()
+        self._cond = threading.Condition()
+        self.dropped_total = 0          # ticks dropped since process start
+        self._drop_pending = 0          # dropped since the last report line
+        self._drop_first_wall = 0.0     # wall time of first/last dropped tick
+        self._drop_last_wall = 0.0      #   in the current report window
+        # -inf: the FIRST drop is reported immediately, later ones at most
+        # once per DROP_REPORT_INTERVAL_SEC.
+        self._drop_reported_at = float("-inf")
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run_guarded, name=f"{prefix}-tick-writer", daemon=True
@@ -325,8 +519,80 @@ class TickWriter:
     # ------------------------------------------------------------------
 
     def enqueue(self, symbol: str, row: dict) -> None:
-        """Add a tick to the write queue. Non-blocking."""
-        self._q.put((symbol.upper(), dict(row)))
+        """
+        Add a tick to the write queue. Never blocks. If the backlog exceeds the
+        age or count limit (a stalled/dead writer), the OLDEST ticks are
+        dropped and counted, so memory stays bounded and the newest data is
+        what survives.
+        """
+        now_m = time.monotonic()
+        report = None
+        with self._cond:
+            self._buf.append((now_m, time.time(), symbol.upper(), dict(row)))
+
+            cutoff = now_m - self.max_queue_age_sec
+            while self._buf and (
+                len(self._buf) > self.max_queue_items or self._buf[0][0] < cutoff
+            ):
+                _m, wall, _sym, _row = self._buf.popleft()
+                if self._drop_pending == 0:
+                    self._drop_first_wall = wall
+                self._drop_last_wall = wall
+                self._drop_pending += 1
+                self.dropped_total += 1
+
+            self._cond.notify()
+
+            if self._drop_pending and now_m - self._drop_reported_at >= DROP_REPORT_INTERVAL_SEC:
+                report = (self._drop_pending, self._drop_first_wall,
+                          self._drop_last_wall, len(self._buf))
+                self._drop_pending = 0
+                self._drop_reported_at = now_m
+
+        if report:   # print outside the lock
+            n, first, last, backlog = report
+            fmt = lambda w: datetime.fromtimestamp(w, IST).strftime("%H:%M:%S")
+            print(
+                f"{self.tag}[WARN] writer backlog over limit — dropped {n} oldest "
+                f"tick(s) enqueued {fmt(first)}–{fmt(last)} IST "
+                f"(backlog now {backlog}, total dropped {self.dropped_total})",
+                flush=True,
+            )
+
+    def _take(self, timeout: float):
+        """Pop the oldest pending (symbol, row), waiting up to `timeout`; None if empty."""
+        with self._cond:
+            if not self._buf:
+                self._cond.wait(timeout)
+            if self._buf:
+                _m, _wall, symbol, row = self._buf.popleft()
+                return symbol, row
+        return None
+
+    def _pending_empty(self) -> bool:
+        with self._cond:
+            return not self._buf
+
+    def _open(self, path: Path) -> sqlite3.Connection:
+        """_open_db(), remembering the connection so a crash can close it."""
+        conn = _open_db(path, self.tag)
+        self._conns = [c for c in self._conns if _is_open(c)] + [conn]
+        return conn
+
+    def _close_all(self) -> None:
+        """
+        Close every connection this writer opened. Called after a crash BEFORE
+        the thread restarts: a connection left holding an open write
+        transaction keeps SQLite's write lock, which would make the restarted
+        thread — and the sibling writer on the same file — fail with
+        "database is locked". close() rolls back anything uncommitted.
+        """
+        conns, self._conns = self._conns, []
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Drain the queue, flush remaining rows, close DB, stop thread."""
@@ -344,27 +610,51 @@ class TickWriter:
 
     def _run_guarded(self) -> None:
         """
-        Wraps _run() so an unhandled exception is logged loudly instead of
-        the writer thread just dying silently — the two writers run on
-        independent threads, so one crashing must not take the other (or
-        the process) down without at least a clear signal in the log.
+        Wraps _run() so an unhandled exception is logged loudly AND the writer
+        thread is restarted (with backoff) instead of staying dead. The two
+        writers run on independent threads, so one crashing must not take the
+        other (or the process) down; before this restart loop a single crash
+        left that stream unwritten until someone restarted the service, while
+        its queue grew without bound.
+
+        Pending ticks live on self (not inside _run), so they survive the
+        restart. Only rows already moved into _run's local flush buffer
+        (at most ~1s worth) are lost when the thread crashes.
         """
-        try:
-            self._run()
-        except Exception:
+        failures = 0
+        while True:
+            started = time.monotonic()
+            try:
+                self._run()
+                return                      # normal exit (shutdown requested)
+            except Exception:
+                print(
+                    f"{self.tag}[ERROR] writer thread crashed:\n"
+                    f"{traceback.format_exc()}",
+                    flush=True,
+                )
+                self._close_all()           # release any write lock the crash left behind
+
+            if self._stop.is_set():
+                return
+            if time.monotonic() - started >= WRITER_RESTART_RESET_AFTER:
+                failures = 0                # it ran healthily for a while
+            failures += 1
+            delay = min(WRITER_RESTART_BASE_DELAY * failures, WRITER_RESTART_MAX_DELAY)
             print(
-                f"{self.tag}[FATAL] writer thread crashed — no further "
-                f"{self.prefix} ticks are being written until restart:\n"
-                f"{traceback.format_exc()}",
+                f"{self.tag}[WARN] restarting writer thread in {delay:.0f}s "
+                f"(consecutive crash #{failures})",
                 flush=True,
             )
+            if self._stop.wait(delay):      # returns early if shutdown requested
+                return
 
     def _run(self) -> None:
         buffered: Dict[str, List[dict]] = {}
         last_flush = time.monotonic()
 
         current_db_path = _hourly_db_path(self.base_dir)
-        conn = _open_db(current_db_path, self.tag)
+        conn = self._open(current_db_path)
         known_tables = _load_existing_tables(conn, self.prefix, self.tag)  # pre-load on restart
 
         # Pre-opened next-hour connection, live only during the window from
@@ -375,7 +665,7 @@ class TickWriter:
         next_buffered: Dict[str, List[dict]] = {}
 
         while True:
-            should_exit = self._stop.is_set() and self._q.empty()
+            should_exit = self._stop.is_set() and self._pending_empty()
             if should_exit:
                 break
 
@@ -388,9 +678,8 @@ class TickWriter:
                 next_db_path = _hourly_db_path(
                     self.base_dir, at=now_dt + timedelta(seconds=secs_left + 1)
                 )
-                next_conn = _open_db(next_db_path, self.tag)
+                next_conn = self._open(next_db_path)
                 next_known_tables = set()
-                pre_created = 0
                 # Driven directly from self.known_symbols (the canonical
                 # symbol list) rather than reverse-parsed from existing
                 # table names — no bare-symbol extraction here means no way
@@ -401,10 +690,14 @@ class TickWriter:
                 # never got pre-created either — iterating the real symbol
                 # list instead means every configured symbol is pre-created
                 # every hour regardless of whether it's ticked yet.
-                for sym in self.known_symbols:
-                    _, created = _ensure_table(next_conn, sym, next_known_tables, self.prefix)
-                    if created:
-                        pre_created += 1
+                #
+                # Created in ONE transaction under _ddl_lock (see
+                # _precreate_tables) so the sibling writer pre-creating its
+                # own tables in this same file cannot interleave schema
+                # changes with ours.
+                pre_created = _precreate_tables(
+                    next_conn, self.known_symbols, next_known_tables, self.prefix
+                )
                 if pre_created:
                     print(
                         f"{self.tag} pre-created {pre_created} table(s) on "
@@ -444,7 +737,7 @@ class TickWriter:
                     if next_conn is not None:
                         self._flush(next_conn, next_buffered, next_known_tables, self.prefix, self.tag, self.known_symbols)
                         next_conn.close()
-                    conn = _open_db(new_db_path, self.tag)
+                    conn = self._open(new_db_path)
                     known_tables = _load_existing_tables(conn, self.prefix, self.tag)
 
                 current_db_path = new_db_path
@@ -458,8 +751,9 @@ class TickWriter:
                     flush=True,
                 )
 
-            try:
-                symbol, row = self._q.get(timeout=0.25)
+            item = self._take(timeout=0.25)
+            if item is not None:
+                symbol, row = item
                 buffered.setdefault(symbol, []).append(row)
                 # --- T-9s to T-0: also write this tick into the next hour's
                 # file, straight from the live stream — no buffering-and-
@@ -467,9 +761,6 @@ class TickWriter:
                 # time into the other buffer. ---
                 if next_conn is not None and secs_left <= DUAL_WRITE_SECONDS:
                     next_buffered.setdefault(symbol, []).append(row)
-                self._q.task_done()
-            except queue.Empty:
-                pass
 
             now = time.monotonic()
             due_time  = (now - last_flush) >= self.flush_interval_sec
@@ -537,7 +828,7 @@ class TickWriter:
 
             if parsed:
                 try:
-                    conn.executemany(sql, parsed)
+                    _insert_rows(conn, sql, parsed, tag, sym)
                     any_rows = True
                 except Exception as exc:
                     print(
@@ -552,6 +843,7 @@ class TickWriter:
 
         if any_rows:
             try:
-                conn.commit()           # one commit covers all symbols
+                # one commit covers all symbols; retried if the file is busy
+                _with_retry(conn.commit, "commit", tag)
             except Exception as exc:
                 print(f"{tag}[ERROR] commit failed: {exc}", flush=True)
