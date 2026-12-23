@@ -37,6 +37,10 @@ JSONB blob. 'daily' candle-history tables are unchanged/legacy JSONB.)
                      them to widen each candle's high/low; NULL on rows
                      written before these columns existed)
 
+    quote_RELIANCE ... in the HISTORY database (PG_HDBNAME) instead hold
+    backfilled candles:
+        timestamp, ingest_ns, open, high, low, close, volume, oi
+
     (symbol/exchange/mode are NOT stored as columns — 100% redundant
     with the table name itself, since each table only ever holds one
     symbol's own ticks.)
@@ -421,6 +425,11 @@ def _safe_symbol(symbol: str) -> str:
     return "".join(c for c in symbol if c.isalnum() or c == "_")
 
 
+def _table_prefix(kind: str) -> str:
+    """'history_quote' writes to the same quote_SYMBOL names as 'quote'."""
+    return "quote" if kind == "history_quote" else kind
+
+
 def _ensure_table(
     conn: psycopg2.extensions.connection,
     prefix: str,
@@ -446,7 +455,7 @@ def _ensure_table(
     it wasn't part of the measured/agreed typed-columns scope, and touching
     it isn't worth the added risk for a table that isn't the size problem.
     """
-    table = f"{prefix}_{_safe_symbol(sym)}".lower()
+    table = f"{_table_prefix(prefix)}_{_safe_symbol(sym)}".lower()
     if table in known_tables:
         return table
 
@@ -454,6 +463,9 @@ def _ensure_table(
 
     if prefix == "quote":
         col_defs = ",\n                ".join(f"{name} {typ}" for name, typ in _QUOTE_COLUMN_DEFS)
+        cur.execute(f"CREATE TABLE IF NOT EXISTS {table} (\n                {col_defs}\n            )")
+    elif prefix == "history_quote":
+        col_defs = ",\n                ".join(f"{name} {typ}" for name, typ in _HISTORY_QUOTE_COLUMN_DEFS)
         cur.execute(f"CREATE TABLE IF NOT EXISTS {table} (\n                {col_defs}\n            )")
     elif prefix == "depth":
         col_defs = ",\n                ".join(f"{name} {typ}" for name, typ in _DEPTH_COLUMN_DEFS)
@@ -490,7 +502,7 @@ def _load_existing_tables(
     cur.execute(
         "SELECT tablename FROM pg_tables "
         "WHERE schemaname='public' AND tablename LIKE %s",
-        (f"{prefix}_%",),
+        (f"{_table_prefix(prefix)}_%",),
     )
     tables = {row[0] for row in cur.fetchall()}
 
@@ -499,7 +511,7 @@ def _load_existing_tables(
     # for why this can't just happen lazily inside _ensure_table. Only
     # applies to the typed-column tables; 'daily' and anything else stays
     # on the legacy JSONB schema untouched.
-    if tables and prefix in ("quote", "depth"):
+    if tables and prefix in ("quote", "history_quote", "depth"):
         try:
             cur = conn.cursor()
             # Reconciliation runs ADD COLUMN IF NOT EXISTS across every
@@ -648,7 +660,21 @@ _DEPTH_COLUMN_DEFS = (
     for field in ("price", "qty", "orders")
 )
 
+# History-DB quote_ tables hold broker candles, not live ticks, so they have
+# their own columns. Same order rule as above: must match _parse().
+_HISTORY_QUOTE_COLUMN_DEFS = (
+    ("timestamp", "BIGINT NOT NULL"),
+    ("ingest_ns", "BIGINT"),
+    ("open", "DOUBLE PRECISION"),
+    ("high", "DOUBLE PRECISION"),
+    ("low", "DOUBLE PRECISION"),
+    ("close", "DOUBLE PRECISION"),
+    ("volume", "BIGINT"),
+    ("oi", "BIGINT"),
+)
+
 _QUOTE_COLUMNS = tuple(name for name, _ in _QUOTE_COLUMN_DEFS)
+_HISTORY_QUOTE_COLUMNS = tuple(name for name, _ in _HISTORY_QUOTE_COLUMN_DEFS)
 _DEPTH_COLUMNS = tuple(name for name, _ in _DEPTH_COLUMN_DEFS)
 
 
@@ -682,7 +708,11 @@ def _reconcile_columns(
     its data — any already-populated raw_json values for old rows are
     left completely alone.
     """
-    defs = _QUOTE_COLUMN_DEFS if prefix == "quote" else _DEPTH_COLUMN_DEFS
+    defs = {
+        "quote": _QUOTE_COLUMN_DEFS,
+        "history_quote": _HISTORY_QUOTE_COLUMN_DEFS,
+        "depth": _DEPTH_COLUMN_DEFS,
+    }[prefix]
     cur = conn.cursor()
     for name, sql_type in defs:
         alter_type = sql_type.replace(" NOT NULL", "")
@@ -702,6 +732,8 @@ def _reconcile_columns(
 def _insert_sql(table: str, prefix: str, dedup: bool = False) -> str:
     if prefix == "quote":
         columns = _QUOTE_COLUMNS
+    elif prefix == "history_quote":
+        columns = _HISTORY_QUOTE_COLUMNS
     elif prefix == "depth":
         columns = _DEPTH_COLUMNS
     else:
@@ -985,6 +1017,13 @@ def _parse(row: dict, prefix: str) -> tuple:
             d.get("high"), d.get("low"),
         )
 
+    if prefix == "history_quote":
+        return (
+            ts_ms, ingest_ns,
+            d.get("open"), d.get("high"), d.get("low"), d.get("close"),
+            d.get("volume"), d.get("oi"),
+        )
+
     if prefix == "depth":
         depth = d.get("depth") or {}
         buy = depth.get("buy") or []
@@ -1163,8 +1202,8 @@ class PgWriter:
         flush_interval_sec: float = 1.0,
         dedup_on_timestamp: bool = False,
     ):
-        if table not in ("depth", "quote", "daily"):
-            raise ValueError("table must be 'depth', 'quote', or 'daily'")
+        if table not in ("depth", "quote", "history_quote", "daily"):
+            raise ValueError("table must be 'depth', 'quote', 'history_quote', or 'daily'")
 
         self.table  = table
         self._tag   = f"[PG_{table.upper()}]"
