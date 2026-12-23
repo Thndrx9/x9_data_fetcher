@@ -523,7 +523,7 @@ class BackfillManager:
 
         # ── create PG writer ──────────────────────────────────────────────
         self._writer = PgWriter(
-            table="quote",
+            table="history_quote",
             dbname=self.history_dbname,
             flush_batch_size=self.flush_batch_size,
             flush_interval_sec=self.flush_interval_sec,
