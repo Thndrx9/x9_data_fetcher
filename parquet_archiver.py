@@ -377,6 +377,12 @@ def _run_once_locked(force_all: bool) -> None:
     else:
         print(f"{_TAG} pass complete — scanned {scanned}, archived {archived}", flush=True)
 
+    # Before any daily merge, which deletes the hourly chunks this reads.
+    try:
+        build_hourly_typed(archive_root)
+    except Exception as exc:
+        print(f"{_TAG}[ERROR] hourly typed build failed: {exc}", flush=True)
+
 
 # ---------------------------------------------------------------------------
 # Daily merge — concatenates a day's hourly chunks into one file per symbol
@@ -972,27 +978,79 @@ def _unmerged_sources(archive_root: Path, day: date) -> List[str]:
     return found
 
 
+def build_hourly_typed(archive_root: Optional[Path] = None) -> None:
+    """
+    Combine every symbol's hourly chunk into one typed file per hour:
+
+        <archive_root>/<DD-MM-YYYY>/<DD-MM-YYYY>-<HH>_quote.parquet
+        <archive_root>/<DD-MM-YYYY>/<DD-MM-YYYY>-<HH>_depth.parquet
+
+    Skips hours already built, and hours whose SQLite file still exists
+    (some symbols may not be archived yet).
+    """
+    archive_root = archive_root or _archive_root()
+    tag = "[ARCHIVER:HOURLY-TYPED]"
+    if not archive_root.exists():
+        return
+
+    chunks: Dict[Tuple[str, int, str], List[Tuple[str, Path]]] = {}
+    for symbol_dir in _typed_symbol_dirs(archive_root):
+        for p in sorted(symbol_dir.glob("*.parquet")):
+            m = _HOURLY_CHUNK_RE.match(p.name)
+            if m:
+                key = (m.group(1), int(m.group(2)), m.group(3))
+                chunks.setdefault(key, []).append((symbol_dir.name, p))
+
+    specs = {
+        "depth": (_DEPTH_TYPED_SCHEMA, _depth_columns),
+        "quote": (_QUOTE_TYPED_SCHEMA, _quote_columns),
+    }
+    for (day_str, hour, prefix), files in sorted(chunks.items()):
+        day = date.fromisoformat(day_str)
+        label = _typed_day_folder(day)
+        out_path = _typed_daily_dir(archive_root, day) / f"{label}-{hour:02d}_{prefix}.parquet"
+        db_name = f"market_{day_str}_{hour:02d}.db"
+        if out_path.exists() or any((d / db_name).exists() for d in _source_dirs()):
+            continue
+        schema, columns_fn = specs[prefix]
+        errors = _write_typed_file(out_path, files, schema, columns_fn, prefix)
+        if errors:
+            print(f"{tag}[WARN] {out_path.name} failed: {', '.join(errors)}", flush=True)
+        else:
+            print(f"{tag} built {out_path.name} from {len(files)} symbol(s)", flush=True)
+
+
 def _build_typed_prefix(
     archive_root: Path, day: date, prefix: str, schema: pa.Schema, columns_fn
+) -> List[str]:
+    """Build one combined daily typed file from the per-symbol daily files."""
+    files = [
+        (d.name, _daily_path(archive_root, prefix, d.name, day))
+        for d in _typed_symbol_dirs(archive_root)
+    ]
+    return _write_typed_file(
+        _typed_combined_path(archive_root, day, prefix),
+        [(s, p) for s, p in files if p.exists()],
+        schema, columns_fn, prefix,
+    )
+
+
+def _write_typed_file(
+    out_path: Path, files: List[Tuple[str, Path]], schema: pa.Schema, columns_fn, prefix: str
 ) -> List[str]:
     """
     Build one combined typed file. Streams one symbol at a time to disk (all
     symbols in memory at once is what can trigger the OOM killer). The file
     is published only if EVERY symbol with a daily file made it in and the
     row count verifies. Returns failure reasons; empty means success (or no
-    daily files for this prefix, in which case nothing is written).
+    input files, in which case nothing is written).
     """
-    out_path = _typed_combined_path(archive_root, day, prefix)
     tmp_path = out_path.with_suffix(".parquet.tmp")
     failures: List[str] = []
     expected_rows = 0
     writer: Optional[pq.ParquetWriter] = None
     try:
-        for symbol_dir in _typed_symbol_dirs(archive_root):
-            symbol = symbol_dir.name
-            daily_path = _daily_path(archive_root, prefix, symbol, day)
-            if not daily_path.exists():
-                continue
+        for symbol, daily_path in files:
             try:
                 table = pa.table(columns_fn(daily_path, symbol), schema=schema)
             except Exception as exc:
