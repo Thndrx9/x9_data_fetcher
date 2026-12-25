@@ -1086,6 +1086,15 @@ def _write_typed_file(
     return failures
 
 
+def _delete_hourly_typed(archive_root: Path, day: date, prefix: str) -> None:
+    pattern = f"{_typed_day_folder(day)}-[0-2][0-9]_{prefix}.parquet"
+    for p in _typed_daily_dir(archive_root, day).glob(pattern):
+        try:
+            p.unlink()
+        except OSError as exc:
+            print(f"[ARCHIVER:HOURLY-TYPED][WARN] could not delete {p.name}: {exc}", flush=True)
+
+
 def build_daily_typed(day: date, archive_root: Optional[Path] = None) -> bool:
     """
     Additive export: parse every symbol's merged daily Parquet for `day` into
@@ -1130,6 +1139,9 @@ def build_daily_typed(day: date, archive_root: Optional[Path] = None) -> bool:
                         failures.extend(errors)
                     else:
                         del pending[prefix]
+                        # The verified daily file replaces this day's hourly ones.
+                        if _typed_combined_path(archive_root, day, prefix).exists():
+                            _delete_hourly_typed(archive_root, day, prefix)
             if not failures:
                 break
             print(
